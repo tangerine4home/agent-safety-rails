@@ -8,5 +8,6 @@ I designed and tested them on my own system, building with AI agents.
 | Tool | What it stops |
 |---|---|
 | [multi-agent-push-guard](multi-agent-push-guard/) | One account publishing another's unshared commits |
+| [dead-refs](dead-refs/) | Agents following instructions that name files which are gone |
 
 MIT licence.
