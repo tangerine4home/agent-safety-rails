@@ -1,0 +1,81 @@
+#!/bin/sh
+# push-scope: Forgejo pre-receive add-on.
+# Rule: every NEW commit in a push must be AUTHORED (%ae, never the committer) by an email
+# that the pushing Forgejo account is allowed to push. Operator accounts bypass.
+# Runs from <repo>.git/hooks/pre-receive.d/ ; the Forgejo dispatcher feeds the ref lines on stdin.
+#
+# Map file (<repo>.git/hooks/push-scope.map, i.e. one level above this script, unless PUSH_SCOPE_MAP
+# is set; keep it non-executable and out of pre-receive.d/), one account per line:
+#     account: email1 email2 ...        # '#' starts a comment
+#     @operator: alice                # accounts that may push anything (bypass)
+# An account that is not listed is REJECTED. Emails compare case-insensitively.
+#
+# Never log the environment: the hook env carries the Forgejo DB password.
+
+ZERO=0000000000000000000000000000000000000000
+HERE=$(dirname "$0")
+MAP=${PUSH_SCOPE_MAP:-$HERE/../push-scope.map}   # NOT in pre-receive.d/: the dispatcher would execute it
+PUSHER=$(printf '%s' "${GITEA_PUSHER_NAME:-}" | tr 'A-Z' 'a-z')
+
+# Drain stdin now (the loop below is the only reader).
+REFS=$(cat)
+
+# Optional escape hatch, checked BEFORE the map is read: set PUSH_SCOPE_OWNER to one account name so a
+# missing or broken map can never lock that person out of fixing it. Unset means no bypass.
+OWNER=$(printf '%s' "${PUSH_SCOPE_OWNER:-}" | tr 'A-Z' 'a-z')
+if [ -n "$OWNER" ] && [ "$PUSHER" = "$OWNER" ]; then
+  echo "push-scope: owner '$PUSHER' - author check bypassed." >&2
+  exit 0
+fi
+
+if [ ! -r "$MAP" ]; then
+  echo "push-scope: map file $MAP unreadable - refusing push (fail closed)." >&2
+  exit 1
+fi
+if [ -z "$PUSHER" ]; then
+  echo "push-scope: no pusher identity in the hook environment - refusing push (fail closed)." >&2
+  exit 1
+fi
+
+# strip comments/blank lines
+CLEAN=$(sed -e 's/#.*$//' -e '/^[[:space:]]*$/d' "$MAP" | tr 'A-Z' 'a-z')
+
+OPERATORS=$(printf '%s\n' "$CLEAN" | sed -n 's/^@operator:[[:space:]]*//p')
+for op in $OPERATORS; do
+  if [ "$op" = "$PUSHER" ]; then
+    echo "push-scope: operator '$PUSHER' - author check bypassed." >&2
+    exit 0
+  fi
+done
+
+ALLOWED=$(printf '%s\n' "$CLEAN" | grep -v '^@' | sed -n "s/^$PUSHER:[[:space:]]*//p" | head -n 1)
+if [ -z "$ALLOWED" ]; then
+  echo "push-scope: account '$PUSHER' is not in the push-scope map - refusing push." >&2
+  exit 1
+fi
+
+BAD=$(mktemp) || exit 1
+trap 'rm -f "$BAD"' EXIT
+
+printf '%s\n' "$REFS" | while read -r old new ref; do
+  [ -n "$new" ] || continue
+  [ "$new" = "$ZERO" ] && continue            # branch/tag deletion carries no commits
+  # Judge only commits the server does not have yet, so merging a colleague's shared work is allowed.
+  RANGE="$new --not --all"
+  # shellcheck disable=SC2086
+  git rev-list --format='%H%x09%ae' $RANGE 2>/dev/null | grep -v '^commit ' | while IFS="$(printf '\t')" read -r sha ae; do
+    ae_l=$(printf '%s' "$ae" | tr 'A-Z' 'a-z')
+    ok=0
+    for a in $ALLOWED; do [ "$a" = "$ae_l" ] && ok=1; done
+    [ "$ok" = 1 ] || echo "  $(printf '%.9s' "$sha")  author $ae  (ref $ref)" >> "$BAD"
+  done
+done
+
+if [ -s "$BAD" ]; then
+  echo "push-scope: REJECTED. Account '$PUSHER' may only push commits authored by: $ALLOWED" >&2
+  echo "push-scope: these commits are authored by someone else:" >&2
+  cat "$BAD" >&2
+  echo "push-scope: push only your own commits, or ask an operator to push them." >&2
+  exit 1
+fi
+exit 0

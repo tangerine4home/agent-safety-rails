@@ -1,0 +1,5 @@
+# account: author emails it may push. Unlisted accounts are refused.
+# Add '@operator: <account>' for an account that may push anything.
+agent-a: agent-a@example.com
+agent-b: agent-b@example.com agent-b-cli@example.com
+backup:  backup@example.com
